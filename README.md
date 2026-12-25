@@ -46,8 +46,8 @@ there is nothing to install and nothing to keep patched. Linux, macOS and
 Windows.
 
 ```bash
-git clone https://github.com/GreyhoundAPI/greyhound-racing-track-bias
-cd greyhound-racing-track-bias
+git clone https://github.com/GreyhoundAPI/greyhoundracing-track-bias
+cd greyhoundracing-track-bias
 python -m trackbias
 ```
 
@@ -109,10 +109,9 @@ python -m trackbias forget-key                    # remove the saved key
 ## The key
 
 A **free key** takes an email and nothing else:
-[greyhoundapi.com/account](https://greyhoundapi.com/account). It reaches results
-over a rolling seven-day window, which is enough to watch the tool work but not
-enough to measure anything: a week gives a few hundred races per track, only
-some of them timed, and the tool will tell you that is too few.
+[greyhoundapi.com/account](https://greyhoundapi.com/account). It reads yesterday's
+racing, which is enough to watch the tool work but not enough to measure anything: the
+tool will tell you that a day is too few races.
 
 A **live key** reaches the full archive, which is where the numbers start
 meaning something.
@@ -268,6 +267,8 @@ data/         downloaded results, JSON Lines, one file per range
 The download cache is the same shape as the trap-bias tool's, so a `data/`
 folder filled by one can be dropped into the other and analysed without
 fetching anything again.
+
+See the [API documentation](https://greyhoundapi.com/documentation) for every field, or ask at [support](https://greyhoundapi.com/support).
 
 ## Licence
 

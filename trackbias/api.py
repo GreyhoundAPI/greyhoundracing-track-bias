@@ -77,7 +77,7 @@ class Client:
         self.limits.remaining = num("X-RateLimit-Remaining")
         self.limits.reset = num("X-RateLimit-Reset")
 
-    def get(self, path: str, params: dict | None = None, count: bool = True) -> dict:
+    def get(self, path: str, params: dict | None = None, count: bool = True, tries: int = 0) -> dict:
         if count:
             self._pace()
 
@@ -105,16 +105,16 @@ class Client:
 
             # 429 is worth handling rather than reporting: the API says exactly
             # when to come back, so come back then.
-            if e.code == 429 and self.limits.reset:
-                wait = max(1, self.limits.reset - int(time.time())) + 1
+            if e.code == 429 and code != "quota_exceeded" and self.limits.reset and tries < 4:
+                wait = min(65, max(1, self.limits.reset - int(time.time())) + 1)
                 if self.verbose:
                     print(f"    rate limited, waiting {wait}s (the API said when)")
                 time.sleep(wait)
-                return self.get(path, params, count=count)
+                return self.get(path, params, count=count, tries=tries + 1)
 
             raise ApiError(e.code, code, msg, err) from None
-        except urllib.error.URLError as e:
-            raise ApiError(0, "network", f"Could not reach the API: {e.reason}") from None
+        except OSError as e:  # no connection, or one that went quiet part way
+            raise ApiError(0, "network", f"Could not reach the API: {getattr(e, 'reason', e)}") from None
 
         if count:
             self.calls += 1
