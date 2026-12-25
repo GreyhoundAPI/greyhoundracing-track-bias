@@ -8,6 +8,7 @@ waits when told to rather than hammering a limit it has already hit.
 
 from __future__ import annotations
 
+import http.client
 import json
 import time
 import urllib.error
@@ -113,7 +114,7 @@ class Client:
                 return self.get(path, params, count=count, tries=tries + 1)
 
             raise ApiError(e.code, code, msg, err) from None
-        except OSError as e:  # no connection, or one that went quiet part way
+        except (OSError, http.client.HTTPException) as e:  # no connection, or one that stopped part way
             raise ApiError(0, "network", f"Could not reach the API: {getattr(e, 'reason', e)}") from None
 
         if count:
