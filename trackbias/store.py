@@ -22,6 +22,10 @@ KEY_FILE = Path.home() / ".greyhoundapi" / "key"
 DATA_DIR = Path(__file__).resolve().parent.parent / "data"
 
 
+# Written into each finished file. A file without it, or with another, is not used.
+FORMAT = 2
+
+
 # ------------------------------------------------------------------------ key
 
 def load_key() -> str | None:
@@ -73,48 +77,83 @@ def _meta_path(p: Path) -> Path:
 class Writer:
     """Streams races to disk one line at a time.
 
-    The first version of the sister tool built a list of every race in memory
-    and wrote one large JSON document at the end. A year is 47,000 races, which
-    is hundreds of megabytes held in RAM for no reason, and it cost a
-    previously-good cache file when the process grew: the write completed into
-    the page cache, was read back happily, and the dirty pages never reached
-    disk.
+    A year of one country is some 46,000 races. Held in memory that is hundreds
+    of megabytes for no reason, so each page is appended as it arrives: memory
+    stays flat however long the range is.
 
-    JSON Lines instead. One race per line, appended as each page arrives, so
-    memory stays flat however long the range and a run that dies half way leaves
-    a file that is still readable up to the last complete line.
-
-    The file is written under a .part name and renamed only on success, so an
-    interrupted run can never replace a good cache with a broken one.
+    The file is written under a .part name and renamed only when it is whole, so
+    an interrupted run can never replace a good file with a broken one. Beside it
+    stands how far it got. A year takes about 930 calls, and a connection that
+    fails on call 900 should not cost the other 899: the next run goes on.
     """
 
-    def __init__(self, date_from: str, date_to: str, region: str | None):
+    def __init__(self, date_from: str, date_to: str, region: str | None, go_on: bool = False):
         DATA_DIR.mkdir(parents=True, exist_ok=True)
         self.final = cache_path(date_from, date_to, region)
         self.part = self.final.with_suffix(".part")
-        self.fh = self.part.open("w", encoding="utf-8")
-        self.n = 0
+        self.state = self.final.with_suffix(".part.json")
+        self.n, self.cursor, size = 0, None, 0
+        if go_on:
+            try:
+                s = json.loads(self.state.read_text(encoding="utf-8"))
+                if s["format"] == FORMAT and s["cursor"] and self.part.stat().st_size >= s["size"]:
+                    self.n, self.cursor, size = int(s["races"]), s["cursor"], int(s["size"])
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
+        self.fh = self.part.open("r+b" if size else "wb")
+        # Anything after the last page that was noted is half a page.
+        self.fh.truncate(size)
+        self.fh.seek(size)
 
-    def add(self, races: list[dict]) -> None:
+    def add(self, races: list[dict], cursor: str | None) -> None:
         for r in races:
-            self.fh.write(json.dumps(r, separators=(",", ":")) + "\n")
-            self.n += 1
+            self.fh.write((json.dumps(r, separators=(",", ":")) + "\n").encode("utf-8"))
+        self.n += len(races)
         self.fh.flush()
         os.fsync(self.fh.fileno())      # on disk, not merely handed to the OS
+        new = self.state.with_suffix(".new")
+        new.write_text(json.dumps({"format": FORMAT, "cursor": cursor, "races": self.n, "size": self.fh.tell()}), encoding="utf-8")
+        new.replace(self.state)
+
+    def restart(self) -> None:
+        self.fh.truncate(0)
+        self.fh.seek(0)
+        self.n, self.cursor = 0, None
 
     def commit(self, meta: dict) -> Path:
         self.fh.close()
         self.part.replace(self.final)   # atomic: never a half-written cache
         _meta_path(self.final).write_text(
-            json.dumps({**meta, "races": self.n}, indent=1), encoding="utf-8")
+            json.dumps({**meta, "format": FORMAT, "races": self.n}, indent=1), encoding="utf-8")
+        self.state.unlink()
         return self.final
 
+    def leave(self) -> None:
+        """Stops here, and keeps what has come for the next run."""
+        self.fh.close()
+        if not self.n:
+            self.abandon()
+
     def abandon(self) -> None:
-        try:
-            self.fh.close()
-            self.part.unlink()
-        except OSError:
-            pass
+        self.fh.close()
+        for p in (self.part, self.state):
+            try:
+                p.unlink()
+            except OSError:
+                pass
+
+
+def is_whole(p: Path) -> bool:
+    """Whether a file was written by a version that reads every page.
+
+    Earlier versions counted pages, and the API counts no further than 2,000
+    races. So a file of theirs can stop there and still say that it is complete.
+    There is no telling which do, and none of them is used.
+    """
+    try:
+        return json.loads(_meta_path(p).read_text(encoding="utf-8")).get("format") == FORMAT
+    except (OSError, ValueError, AttributeError):
+        return False
 
 
 def load_cached(date_from: str, date_to: str, region: str | None):
@@ -129,7 +168,7 @@ def load_cached(date_from: str, date_to: str, region: str | None):
     nothing goes stale and nothing is counted twice.
     """
     p = cache_path(date_from, date_to, region)
-    if not p.exists():
+    if not p.exists() or not is_whole(p):
         return None
     if date_to >= date.today().isoformat():
         return None                     # exists, but incomplete: fetch it again
@@ -148,23 +187,20 @@ def _read(p: Path):
                 continue            # a partial last line from an interrupted run
 
 
-def read_all():
-    """Every cached race, from every file, one at a time."""
-    if not DATA_DIR.exists():
-        return
-    for p in sorted(DATA_DIR.glob("results_*.jsonl")):
+def whole_files() -> list[Path]:
+    return [p for p in sorted(DATA_DIR.glob("results_*.jsonl")) if is_whole(p)]
+
+
+def old_files() -> list[Path]:
+    """Files of an earlier version. See is_whole()."""
+    return [p for p in sorted(DATA_DIR.glob("results_*.jsonl")) if not is_whole(p)]
+
+
+def read_files(files):
+    """Every race of these files, one at a time."""
+    for p in files:
         yield from _read(p)
 
 
 def cached_ranges() -> list[tuple[str, int]]:
-    if not DATA_DIR.exists():
-        return []
-    out = []
-    for p in sorted(DATA_DIR.glob("results_*.jsonl")):
-        try:
-            m = json.loads(_meta_path(p).read_text(encoding="utf-8"))
-            n = int(m.get("races", 0))
-        except Exception:
-            n = sum(1 for _ in p.open(encoding="utf-8"))
-        out.append((p.name, n))
-    return out
+    return [(p.name, int(json.loads(_meta_path(p).read_text(encoding="utf-8")).get("races", 0))) for p in whole_files()]

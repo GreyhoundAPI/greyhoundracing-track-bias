@@ -61,6 +61,10 @@ python -m trackbias
 python -m trackbias --region GB
 python -m trackbias 2024-01-01 2026-09-01 --region GB --csv track-bias.csv
 
+# Ireland, or everything there is
+python -m trackbias --region IE
+python -m trackbias --all
+
 # skip the prompts (for scripts and cron)
 python -m trackbias -y --region GB
 ```
@@ -80,7 +84,7 @@ threshold was applied to, and what was excluded and why.
 
 ```bash
 python -m trackbias --format json --region GB 2025-09-01 2026-08-31 > track-bias.json
-python -m trackbias --format json --both '6 months ago' yesterday | jq '.combinations[0]'
+python -m trackbias --format json --all '6 months ago' yesterday | jq '.combinations[0]'
 ```
 
 Two things follow from asking for JSON:
@@ -129,7 +133,7 @@ with a reason and a link, rather than on request four hundred of an export.
 **Paces itself from your own limit.** It reads `X-RateLimit-Limit` from the
 response rather than assuming a number, and leaves a 10% margin so it never
 sees a 429. If it does get one, it waits for `X-RateLimit-Reset` instead of
-retrying blindly.
+retrying blindly. A server error or a lost connection is tried three more times.
 
 **Never downloads the same range twice.** Settled results do not change, so a
 range already in `data/` is read from disk. A range that includes today is never
@@ -142,11 +146,20 @@ would double the sample and halve every p-value without moving a single
 percentage, which is the worst kind of wrong because it looks right. The
 analysis keys on `race_id`, skips the second copy, and says how many it skipped.
 
+**Reads every race, however many there are.** The API gives 50 races a page and
+counts no further than 2,000, so a tool that goes by the number of pages stops
+there. This one follows the API's cursor until there is no more. A year of
+British racing is some 46,000 races and 930 calls. While it runs you see the day
+it has reached and the time left.
+
+**Goes on where it was cut off.** What has come is kept, so a lost connection or
+Ctrl-C costs nothing: the same command goes on from there. Files of versions
+before 1.1 are not used, since they can stop at 2,000 races without saying so.
+
 **Streams to disk, and cannot corrupt what is already there.** Races are written
 one per line as they arrive, so memory stays flat whether you fetch a month or a
 decade. The file is written under `.part` and renamed only when the fetch
-finishes, so an interrupted run never replaces a good cache with a broken one,
-and a partial final line is skipped on read rather than failing the lot.
+finishes, so an interrupted run never replaces a good cache with a broken one.
 
 **Fetches the track list rather than hard-coding it.** Tracks close. Crayford
 has gone. A list baked into a tool goes wrong silently, which is the worst way
@@ -262,6 +275,7 @@ trackbias/
   ui.py       boxes, bars and colour
   __main__.py the CLI
 data/         downloaded results, JSON Lines, one file per range
+tests/        the download against a small API of our own: python -m unittest
 ```
 
 The download cache is the same shape as the trap-bias tool's, so a `data/`

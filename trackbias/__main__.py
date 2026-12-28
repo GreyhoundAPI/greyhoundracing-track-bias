@@ -12,10 +12,9 @@ from second or from further back.
     python -m trackbias bias
     python -m trackbias status
 
-The first run asks for your API key and remembers it. A free key works: the
-results endpoint is on the free tier for a rolling seven-day window, which is
-enough to see the tool work; a live key reaches the full archive, which is where
-the numbers start meaning something.
+The first run asks for your API key and remembers it. A free key works: it
+reads yesterday's racing, which is enough to see the tool work. A live key reaches
+the full archive, which is where the numbers start meaning something.
 
     https://greyhoundapi.com/account
 """
@@ -27,14 +26,16 @@ import csv
 import json
 import os
 import sys
+import time
 from datetime import date, datetime, timedelta, timezone
 
 from . import ui
-from .api import ApiError, Client
+from .api import PAGE, ApiError, Client
 from .bias import BUCKETS, LABELS, MIN_RACES, baselines, build, rows, skipped
 from .prompt import ask_choice, ask_date, parse_when
 from .store import (DATA_DIR, Writer, cache_path, cached_ranges, forget_key,
-                    load_cached, load_key, read_all, save_key)
+                    load_cached, load_key, old_files, read_files, save_key,
+                    whole_files)
 from .ui import (AMBER, BLUE, BOLD, DIM, GREEN, GREY, RED, bar, blank,
                  bottom, line, row, rule, set_quiet, step, top)
 
@@ -99,8 +100,9 @@ def _connect(ask: bool = True) -> Client:
 
 # -------------------------------------------------------------------- fetch
 
-def cmd_fetch(args) -> None:
-    c = _connect(ask=not ui.QUIET)
+def cmd_fetch(args) -> str:
+    """Downloads a range, or finds it on disk. Gives back the file it is in."""
+    c = getattr(args, "client", None) or _connect(ask=not ui.QUIET)
     df, dt = _valid_date(args.date_from), _valid_date(args.date_to)
     if df > dt:
         df, dt = dt, df
@@ -109,80 +111,109 @@ def cmd_fetch(args) -> None:
     # filling up, and a half day cached as complete is a wrong answer that looks
     # right. load_cached() makes the reuse decision; the write always happens so
     # the analysis has something to read.
-    today = date.today().isoformat()
-    complete_range = dt < today
-
-    if not args.refresh:
-        got = load_cached(df, dt, args.region)
-        if got is not None:
-            step(2, "Download")
-            line(f"{GREY('already have')} {df} {GREY('..')} {dt}"
-                 + (f"  {GREY('·')}  {args.region}" if args.region else ""))
-            line(GREY(f"cached in {cache_path(df, dt, args.region).name}, nothing fetched"))
-            return
+    complete_range = dt < date.today().isoformat()
+    where = f"{df} {GREY('..')} {dt}" + (f"  {GREY('·')}  {args.region}" if args.region else "")
 
     step(2, "Download")
-    line(f"{df} {GREY('..')} {dt}" + (f"  {GREY('·')}  {args.region}" if args.region else ""))
+    if not args.refresh and load_cached(df, dt, args.region) is not None:
+        line(f"{GREY('already have')} {where}")
+        line(GREY(f"cached in {cache_path(df, dt, args.region).name}, nothing fetched"))
+        return cache_path(df, dt, args.region)
+    line(where)
 
-    # Streamed to disk page by page. Holding a year in memory is what corrupted
-    # a good cache file the first time the sister tool ran.
-    w = Writer(df, dt, args.region)
-    n, page, pages = 0, 1, None
+    # Streamed to disk page by page, so memory stays flat. What an earlier run
+    # of the same range left behind is gone on from.
+    w = Writer(df, dt, args.region, go_on=complete_range and not args.refresh)
+    if w.n:
+        line(GREY(f"{w.n:,} races are here from a run that was cut off, going on from there"))
+    n, cursor, resumed, total, capped, first, page = w.n, w.cursor, bool(w.n), None, False, None, 0
+    span = max(1, (date.fromisoformat(dt) - date.fromisoformat(df)).days)
+    began = time.monotonic()
+
+    def stop(why: str) -> None:
+        w.leave()
+        kept = f"\n\n  {w.n:,} races are kept. The same command goes on from there." if w.n and complete_range else ""
+        _die(why + kept)
 
     try:
         while True:
             try:
-                r = c.results_page(df, dt, page, args.region, limit=200)
+                r = c.results_page(df, dt, args.region, cursor)
             except ApiError as e:
-                w.abandon()
-                if e.code == "outside_sandbox_window":
-                    _die(f"{e.message}\n\n  A free key reaches back 7 days. For the archive you "
-                         f"need a live key: https://greyhoundapi.com/pricing")
-                _die(f"{e.code}: {e.message}")
+                if resumed and page == 0 and e.status == 400:
+                    # The place it had reached is no longer known to the API.
+                    w.restart()
+                    n, cursor, resumed = 0, None, False
+                    continue
+                if e.status == 403:
+                    stop(f"{e.message}\n\n  A free key reads yesterday's racing only. The archive needs a paid plan: "
+                         f"https://greyhoundapi.com/pricing")
+                stop(f"{e.code}: {e.message}")
 
-            data = r.get("data", [])
-            meta = r.get("meta", {})
+            data, meta = r.get("data") or [], r.get("meta") or {}
+            following = meta.get("next_cursor")
+            if following and following == cursor:
+                stop("The API gave the same page twice, so the download was stopped.")
+            page += 1
             n += len(data)
-            w.add(data)
+            w.add(data, following)
 
-            if pages is None:
-                pages = meta.get("total_pages") or 1
-                total = meta.get("total")
-                if total:
-                    mins = pages * c.limits.pace / 60
-                    est = f"  {GREY('·')}  about {mins:.1f} min" if pages > 1 else ""
-                    total_s = f"{total:,}"
-                    line(f"{BOLD(total_s)} races  {GREY('·')}  {pages} page(s) of 200{est}")
+            if page == 1:
+                total, capped = meta.get("total"), bool(meta.get("total_capped"))
+                if total and not resumed:
+                    pages = -(-total // PAGE)
+                    if capped:
+                        # The API counts no further than this, so it is not the number of races.
+                        line(f"{BOLD(f'{total:,} or more')} races  {GREY('·')}  {PAGE} a page, the time left shows below")
+                    else:
+                        est = f"  {GREY('·')}  about {pages * c.limits.pace / 60:.1f} min" if pages > 1 else ""
+                        line(f"{BOLD(f'{total:,}')} races  {GREY('·')}  {pages} page(s) of {PAGE}{est}")
 
-            # One line, rewritten in place. 236 pages of scrollback tells you
-            # nothing that the current line does not.
-            left = ""
-            if c.limits.remaining is not None:
-                left = f"  {GREY('·')}  {c.limits.remaining} req left"
+            # One line, rewritten in place. A thousand pages of scrollback tell
+            # you nothing that the current line does not.
             if not ui.QUIET:
-                print(f"\r     page {page}/{pages}  {GREY('·')}  {n:,} races{left}   ",
-                      end="", flush=True)
+                day = next((d for d in (_day(x) for x in reversed(data)) if d), None)
+                first = first or next((d for d in (_day(x) for x in data) if d), None)
+                note = ""
+                if day and first:
+                    # Races come in order of time, so the day reached says how far it is.
+                    done = min(1.0, abs((day - first).days) / span)
+                    if done > 0.02 and following:
+                        mins = (time.monotonic() - began) * (1 - done) / done / 60
+                        note = f"  {GREY('·')}  at {day}  {GREY('·')}  about {max(1, round(mins))} min left"
+                print(f"\r     {n:,} races{note}".ljust(78), end="", flush=True)
 
-            nxt = meta.get("next_page")
-            if not nxt or page >= (pages or 1):
+            cursor = following
+            if not cursor:
                 break
-            page = nxt
     except KeyboardInterrupt:
-        w.abandon()
-        print("\n\n  stopped, nothing written\n")
-        raise SystemExit(130)
+        print()
+        stop("Stopped.")
 
     if not ui.QUIET:
-        print("\r" + " " * 70 + "\r", end="")
+        print("\r" + " " * 78 + "\r", end="")
+    if complete_range and total and not capped and not resumed and n < total:
+        w.abandon()
+        _die(f"Only {n:,} of {total:,} races came, so nothing was saved. Try again in a few minutes.")
     p = w.commit({
         "date_from": df, "date_to": dt, "region": args.region,
         "downloaded_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "api_calls": c.calls, "complete_range": complete_range,
     })
     tail = "" if complete_range else GREY("  ·  re-fetched next run, today is not over")
-    n_s = f"{n:,}"
-    line(f"{BOLD(n_s)} races  {GREY('·')}  {c.calls} API call(s)  "
+    line(f"{BOLD(f'{n:,}')} races  {GREY('·')}  {c.calls} API call(s)  "
          f"{GREY('·')}  data/{p.name}{tail}")
+    return p
+
+
+def _day(race: dict):
+    """The day of a race, or None."""
+    start = race.get("scheduled_start")
+    when = race.get("date_local") or (start or {}).get("local") if isinstance(start, dict) or race.get("date_local") else start
+    try:
+        return date.fromisoformat(str(when)[:10])
+    except ValueError:
+        return None
 
 
 # --------------------------------------------------------------------- bias
@@ -192,14 +223,18 @@ def cmd_bias(args) -> None:
     if as_json:
         set_quiet(True)
 
-    files = sorted(DATA_DIR.glob("results_*.jsonl"))
+    # After a download only its own range counts. Asked for by itself, everything on disk does.
+    files = getattr(args, "files", None) or whole_files()
     if not files:
+        if old_files():
+            _die("What is on disk was downloaded by an earlier version, which could stop at 2,000 races.\n"
+                 f"  It is not used any more. Download the range again:\n\n  python -m trackbias fetch '1 year ago' yesterday")
         _die("Nothing downloaded yet. Try:\n\n"
              "  python -m trackbias fetch 2026-01-01 2026-08-31")
 
     # Streamed, so several years costs no more memory than one month.
     step(3, "Track bias")
-    grid, pools, stats = build(read_all())
+    grid, pools, stats = build(read_files(files))
     total_all = sum(c["races_all"] for c in grid.values())
     total = sum(c["races"] for c in grid.values())
     line(GREY(f"{total:,} timed races of {total_all:,} usable, "
@@ -444,6 +479,17 @@ def cmd_bias(args) -> None:
 
 # ---------------------------------------------------------------------- run
 
+def _racing(client: Client, region: str) -> str:
+    """How many tracks of a region race at the moment, as the API has it."""
+    if not hasattr(client, "racing"):
+        try:
+            client.racing = [t.get("region") for t in client.tracks()]
+        except ApiError:
+            client.racing = []
+    n = client.racing.count(region)
+    return f"{n} track{'' if n == 1 else 's'} racing now" if n else ""
+
+
 def cmd_run(args) -> None:
     """Key, region, range, fetch, analyse: one command.
 
@@ -460,6 +506,7 @@ def cmd_run(args) -> None:
     df = args.date_from
     dt = args.date_to
 
+    client = None
     as_json = getattr(args, "format", "table") == "json"
     if as_json:
         # Nothing but the document reaches stdout.
@@ -470,7 +517,7 @@ def cmd_run(args) -> None:
             _die("--format json cannot ask questions.\n\n"
                  "  Give it everything on the command line:\n\n"
                  "    python -m trackbias --format json --region GB 2025-09-01 2026-08-31\n"
-                 "    python -m trackbias --format json --both '6 months ago' yesterday\n")
+                 "    python -m trackbias --format json --all '6 months ago' yesterday\n")
 
     if not as_json and not args.yes and (region is None or df is None):
         top(BOLD("GREYHOUND TRACK BIAS"))
@@ -478,13 +525,16 @@ def cmd_run(args) -> None:
         row("at every track and distance.")
         row(GREY("Counted from real results. Nothing is guessed."))
         bottom()
+        # The key first: it is needed anyway, and with it the choices can say what there is.
+        client = _connect()
         print()
 
         if region is None:
             region = ask_choice("Region", [
-                ("GB", "Great Britain", "every track under rules"),
-                ("AU", "Australia", "Victoria only"),
-                (None, "Both", "everything we hold"),
+                ("GB", "Great Britain", _racing(client, "GB")),
+                ("AU", "Australia", _racing(client, "AU")),
+                ("IE", "Ireland", _racing(client, "IE")),
+                (None, "All of them", "everything we hold"),
             ], default=1)
             print()
 
@@ -504,13 +554,13 @@ def cmd_run(args) -> None:
         df, dt = dt, df
 
     # 1. fetch, or notice it is already here
-    cmd_fetch(argparse.Namespace(
-        date_from=df, date_to=dt, region=region, refresh=False, func=None))
+    got = cmd_fetch(argparse.Namespace(
+        date_from=df, date_to=dt, region=region, refresh=False, client=client, func=None))
 
     # 2. straight into the analysis, no second command
     cmd_bias(argparse.Namespace(
         min_races=args.min_races, region=region, csv=args.csv,
-        date_from=df, date_to=dt,
+        date_from=df, date_to=dt, files=[got],
         format=getattr(args, "format", "table"), func=None))
 
 
@@ -521,6 +571,9 @@ def cmd_status(args) -> None:
     print(f"  key: {'saved' if key else 'not saved'}"
           + (f" ({key[:14]}…)" if key else ""))
     got = cached_ranges()
+    old = old_files()
+    if old:
+        print(f"  not used: {len(old)} file(s) of an earlier version, which could stop at 2,000 races. They can be deleted.")
     if not got:
         print("  data: nothing downloaded yet\n")
         return
@@ -547,13 +600,13 @@ def main(argv=None) -> None:
     f = sub.add_parser("fetch", help="download results for a date range")
     f.add_argument("date_from")
     f.add_argument("date_to", nargs="?", default=date.today().isoformat())
-    f.add_argument("--region", choices=["GB", "AU"], default=None)
+    f.add_argument("--region", choices=["GB", "AU", "IE"], default=None)
     f.add_argument("--refresh", action="store_true", help="re-download even if cached")
     f.set_defaults(func=cmd_fetch)
 
     b = sub.add_parser("bias", help="compute track bias from what you have downloaded")
     b.add_argument("--min-races", type=int, default=MIN_RACES)
-    b.add_argument("--region", choices=["GB", "AU"], default=None)
+    b.add_argument("--region", choices=["GB", "AU", "IE"], default=None)
     b.add_argument("--csv", default=None, help="also write a CSV")
     b.add_argument("--format", choices=["table", "json"], default="table")
     b.set_defaults(func=cmd_bias)
@@ -561,8 +614,8 @@ def main(argv=None) -> None:
     r = sub.add_parser("run", help="fetch and analyse in one go (the default)")
     r.add_argument("date_from", nargs="?", default=None)
     r.add_argument("date_to", nargs="?", default=None)
-    r.add_argument("--region", choices=["GB", "AU"], default=None)
-    r.add_argument("--both", action="store_true", help="both regions, no prompt")
+    r.add_argument("--region", choices=["GB", "AU", "IE"], default=None)
+    r.add_argument("--all", "--both", dest="both", action="store_true", help="every region, no prompt")
     r.add_argument("--min-races", type=int, default=MIN_RACES)
     r.add_argument("--csv", default=None)
     r.add_argument("-y", "--yes", action="store_true", help="skip the prompts")

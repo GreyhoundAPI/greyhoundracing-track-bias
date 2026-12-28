@@ -17,7 +17,11 @@ import urllib.request
 from dataclasses import dataclass
 
 BASE = "https://api.greyhoundapi.com/v1"
-UA = "greyhound-racing-track-bias/1.0"
+PAGE = 50
+"""Races in one answer. The API gives no more, whatever is asked for."""
+WAITS = (2, 8, 20)
+"""Seconds before another try after a server error or a lost connection."""
+UA = "greyhound-racing-track-bias/1.1"
 
 
 class ApiError(Exception):
@@ -113,8 +117,15 @@ class Client:
                 time.sleep(wait)
                 return self.get(path, params, count=count, tries=tries + 1)
 
+            if e.code >= 500 and tries < len(WAITS):
+                time.sleep(WAITS[tries])
+                return self.get(path, params, count=count, tries=tries + 1)
+
             raise ApiError(e.code, code, msg, err) from None
         except (OSError, http.client.HTTPException) as e:  # no connection, or one that stopped part way
+            if tries < len(WAITS):
+                time.sleep(WAITS[tries])
+                return self.get(path, params, count=count, tries=tries + 1)
             raise ApiError(0, "network", f"Could not reach the API: {getattr(e, 'reason', e)}") from None
 
         if count:
@@ -155,30 +166,25 @@ class Client:
         return self.limits
 
     def tracks(self) -> list[dict]:
-        """Every track the API currently lists.
+        """Every track that has raced lately, with its region.
 
         Fetched, never hard-coded. Tracks close (Crayford has gone) and a list
         baked into a tool goes wrong silently, which is the worst way for a list
         to be wrong.
         """
-        out, page = [], 1
-        while True:
-            r = self.get("/tracks", {"limit": 200, "page": page})
-            out.extend(r.get("data", []))
-            nxt = (r.get("meta") or {}).get("next_page")
-            if not nxt:
-                break
-            page = nxt
-        return out
+        return self.get("/tracks").get("data") or []
 
-    def results_page(self, date_from: str, date_to: str, page: int,
-                     region: str | None = None, limit: int = 200) -> dict:
-        """One page of results. 200 is the documented maximum and the fewest
-        requests for a given range, which matters when the range is a year."""
+    def results_page(self, date_from: str, date_to: str, region: str | None = None, cursor: str | None = None) -> dict:
+        """One page of results, and in its meta the cursor of the next.
+
+        By cursor and not by page number: the API counts no further than 2,000
+        races (`total_capped` says so), so page numbers end at 40 however many
+        races there are. The cursor goes on until it is empty.
+        """
         return self.get("/results", {
             "date_from": date_from,
             "date_to": date_to,
             "region": region,
-            "page": page,
-            "limit": limit,
+            "limit": PAGE,
+            "cursor": cursor,
         })
